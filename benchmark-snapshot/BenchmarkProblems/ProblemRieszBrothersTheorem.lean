@@ -8,6 +8,7 @@ namespace ProblemRieszBrothersTheorem
 
 open MeasureTheory
 
+set_option linter.deprecated false in
 -- ANCHOR: riesz_brothers_theorem__riesz_brothers_theorem
 theorem riesz_brothers_theorem (μ : ComplexMeasure UnitAddCircle)
     (hμ : ∀ n : ℕ, 1 ≤ n → ∫ᵛ z, fourier n z ∂[ContinuousLinearMap.mul ℝ ℂ; μ] = 0) :
