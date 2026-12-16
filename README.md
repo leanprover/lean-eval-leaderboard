@@ -243,3 +243,9 @@ See:
 - [docs/site-data-schema.md](docs/site-data-schema.md)
 - [docs/site-data-v2.md](docs/site-data-v2.md)
 - [docs/website-plan.md](docs/website-plan.md)
+
+## Lean toolchain
+
+This repository tracks every Lean release candidate and stable release; the current
+version is in [`lean-toolchain`](lean-toolchain). The `benchmark-snapshot/` toolchain instead follows leanprover/lean-eval and is advanced by the "Advance benchmark-snapshot" workflow; its SubVerso pin must match the one Verso brings into the site. It is kept current by an AI agent, see
+[kim-em/toolchain-bumps](https://github.com/kim-em/toolchain-bumps).
