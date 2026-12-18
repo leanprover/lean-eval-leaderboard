@@ -130,6 +130,9 @@ def theme (_name : String) (siteName : String) : Theme := {
                   <a href="https://mathlib-initiative.org/">{{textHtml footerLinkMathlibInitiative}}</a>
                   <a href="https://leanprover.zulipchat.com/">{{textHtml footerLinkZulip}}</a>
                 </div>
+                <div class="footer-row footer-row--acknowledgement">
+                  <span>{{textHtml footerAcknowledgement}}</span>
+                </div>
               </div>
             </footer>
           </div>
