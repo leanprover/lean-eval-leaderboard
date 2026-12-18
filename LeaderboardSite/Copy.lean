@@ -67,6 +67,8 @@ def footerCommunityHeading      : String := "Community"
 def footerLinkLean              : String := "Lean"
 def footerLinkMathlibInitiative : String := "Mathlib Initiative"
 def footerLinkZulip             : String := "Zulip"
+def footerAcknowledgement       : String :=
+  "Evaluation compute provided by the Beneficial AI Foundation and the Lean FRO."
 
 /-! ## Page-title separator (SiteTheme.lean) -/
 
