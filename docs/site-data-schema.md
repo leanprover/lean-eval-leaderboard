@@ -101,6 +101,10 @@ while this compatibility view counts a model/user/problem only once.
 Results for catalog entries with `visible = false` are removed before model,
 submitter, score, rarity, provenance, and summary aggregation. Hidden fixtures
 therefore cannot create a leaderboard row or leak through the public site data.
+Production builds also remove every result that the State projection marks
+`leaderboard_eligible: false` (a terminal retraction) at the same point, so
+this view credits the same results as the lifecycle-aware leaderboard. Builds
+without a State projection have no retraction evidence and keep every record.
 
 `leaderboard-preview.json` contains this exact payload plus:
 

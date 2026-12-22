@@ -1119,8 +1119,14 @@ def build_leaderboard_payload(
     benchmark_repo: pathlib.Path,
     problems: list[Problem],
     raw_results: list[dict[str, Any]],
+    retracted_result_ids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """Aggregate results against the complete visible/hidden catalog."""
+    """Aggregate results against the complete visible/hidden catalog.
+
+    Records whose stable ``result_id`` is in ``retracted_result_ids`` (State
+    marks them ``leaderboard_eligible: false``) are skipped like hidden
+    fixtures: they create no row, score, submitter, or provenance entry.
+    """
 
     catalog_problem_map = {problem.id: problem for problem in problems}
     problem_map = {
@@ -1144,6 +1150,8 @@ def build_leaderboard_payload(
             if catalog_problem is not None and not catalog_problem.visible:
                 # Hidden catalog entries are internal fixtures. They must not
                 # create a row, affect a score, or leak into public provenance.
+                continue
+            if record["result_id"] in retracted_result_ids:
                 continue
             public_submitters.add(user)
             model_name = normalize_model_name(record["declared_model"])
@@ -1483,18 +1491,6 @@ def main() -> int:
     ]
 
     write_json(output_dir / "problems.json", build_problem_payload(benchmark_repo, problems))
-    leaderboard_payload = build_leaderboard_payload(
-        results_repo, benchmark_repo, problems, raw_results
-    )
-    write_json(output_dir / "leaderboard.json", leaderboard_payload)
-    preview_payload = {
-        **leaderboard_payload,
-        "preview": {
-            "kind": "results-v2-compatibility",
-            "source": "strict-v2-normalized-results",
-        },
-    }
-    write_json(output_dir / "leaderboard-preview.json", preview_payload)
     fixture_path = (
         pathlib.Path(args.preview_fixture).resolve() if args.preview_fixture else None
     )
@@ -1528,6 +1524,25 @@ def main() -> int:
     solutions = merge_solutions(state_solutions, fallback_solutions)
     apply_state_projection_overlays(solutions, state_projection)
     apply_acceptance_measurements(solutions, state_projection)
+    # The compatibility leaderboard reads the raw results store, which never
+    # forgets a record; State retractions are applied here so /legacy/ agrees
+    # with the lifecycle-aware credits.
+    leaderboard_payload = build_leaderboard_payload(
+        results_repo,
+        benchmark_repo,
+        problems,
+        raw_results,
+        frozenset(solution.result_id for solution in solutions if solution.retracted),
+    )
+    write_json(output_dir / "leaderboard.json", leaderboard_payload)
+    preview_payload = {
+        **leaderboard_payload,
+        "preview": {
+            "kind": "results-v2-compatibility",
+            "source": "strict-v2-normalized-results",
+        },
+    }
+    write_json(output_dir / "leaderboard-preview.json", preview_payload)
     attach_original_verification(solutions, fallback_solutions, results_repo, git_head(results_repo))
     lifecycle_files = build_lifecycle_projection(
         problems=problems,

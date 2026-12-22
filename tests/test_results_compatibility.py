@@ -146,6 +146,47 @@ class ResultsCompatibilityTests(unittest.TestCase):
             entry["solved_problems"][0]["solved_at"], "2026-04-11T10:45:00Z"
         )
 
+    def test_retracted_results_are_not_public_or_scored(self) -> None:
+        retracted = schema_version_2_document()
+        retracted["user"] = "bob"
+        retracted_record = retracted["results"][0]
+        retracted_record["declared_model"] = "Ported Model"
+        retracted_record["result_id"] = result_id(
+            "bob", "Ported Model", "two_plus_two", 1
+        )
+        with (
+            patch("scripts.generate_site_data.git_head", return_value="c" * 40),
+            patch(
+                "scripts.generate_site_data.utc_now",
+                return_value="2026-08-20T00:00:00Z",
+            ),
+        ):
+            unfiltered = build_leaderboard_payload(
+                results_repo=pathlib.Path("results"),
+                benchmark_repo=pathlib.Path("benchmark"),
+                problems=[problem()],
+                raw_results=[schema_version_2_document(), retracted],
+            )
+            leaderboard = build_leaderboard_payload(
+                results_repo=pathlib.Path("results"),
+                benchmark_repo=pathlib.Path("benchmark"),
+                problems=[problem()],
+                raw_results=[schema_version_2_document(), retracted],
+                retracted_result_ids=frozenset({retracted_record["result_id"]}),
+            )
+        self.assertEqual(len(unfiltered["entries"]), 2)
+        self.assertEqual(unfiltered["summary"]["submitters"], 2)
+        self.assertEqual(
+            [entry["model_name"] for entry in leaderboard["entries"]],
+            ["Claude Opus 4.6"],
+        )
+        self.assertEqual(leaderboard["summary"]["submitters"], 1)
+        self.assertEqual(
+            leaderboard["entries"][0]["submitters"],
+            [{"user": "alice", "solved_total": 1}],
+        )
+        self.assertNotIn(retracted_record["result_id"], str(leaderboard))
+
     def test_invalid_schema_version_2_fails_before_aggregation(self) -> None:
         document = schema_version_2_document()
         document["results"][0]["benchmark_commit"] = "mutable-main"
