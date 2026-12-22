@@ -19,7 +19,7 @@ open CategoryTheory AlgebraicTopology
 
 /-- Integral singular homology in degree `n`, as an additive group. -/
 noncomputable abbrev IntegralHomology (n : ℕ) (X : Type) [TopologicalSpace X] : AddCommGrpCat :=
-  ((singularHomologyFunctor AddCommGrpCat n).obj (AddCommGrpCat.of ℤ)).obj (TopCat.of X)
+  ((singularHomologyFunctor AddCommGrpCat.{0} n).obj (AddCommGrpCat.of ℤ)).obj (TopCat.of X)
 
 
 
@@ -30,7 +30,7 @@ open CategoryTheory AlgebraicTopology
 
 -- ANCHOR: hurewicz_h1_abelianization__hurewicz_h1_abelianization
 theorem hurewicz_h1_abelianization (X : Type) [TopologicalSpace X] [PathConnectedSpace X] (x : X) :
-    Nonempty (Additive (Abelianization (FundamentalGroup X x)) ≃+
+    Nonempty (Additive ((FundamentalGroup X x) ⧸ commutator (FundamentalGroup X x)) ≃+
       (IntegralHomology 1 X : Type)) := by
   sorry
 -- ANCHOR_END: hurewicz_h1_abelianization__hurewicz_h1_abelianization

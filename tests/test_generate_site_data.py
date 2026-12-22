@@ -3,11 +3,15 @@ import pathlib
 import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
 
 from scripts.generate_site_data import (
+    benchmark_snapshot_lakefile,
+    import_root,
     dedupe_universe_declarations,
     fetch_json_url,
     load_manifest,
+    validate_generated_revisions,
     load_results,
     preserve_root_declarations,
     qualify_probability_root_opens,
@@ -30,6 +34,32 @@ class SnapshotContextTests(unittest.TestCase):
         )
         self.assertEqual(urlopen.call_count, 2)
         sleep.assert_called_once_with(2)
+
+
+class GeneratedRevisionTests(unittest.TestCase):
+    def validate(self, rows, revision=2):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "generated").mkdir()
+            (root / "generated/index.json").write_text(json.dumps(rows))
+            validate_generated_revisions(root, [SimpleNamespace(id="alpha", statement_revision=revision)])
+
+    def test_matching_generated_revision_is_publishable(self):
+        self.validate([{"id": "alpha", "statement_revision": 2}])
+
+    def test_new_manifest_with_old_generated_statement_cannot_publish(self):
+        with self.assertRaisesRegex(SystemExit, "alpha .*manifest 2, generated 1"):
+            self.validate([{"id": "alpha", "statement_revision": 1}])
+
+    def test_missing_generated_problem_cannot_publish(self):
+        with self.assertRaisesRegex(SystemExit, "generated missing"):
+            self.validate([])
+
+    def test_malformed_or_duplicate_generated_revisions_cannot_publish(self):
+        for rows in [None, [{"id": "alpha", "statement_revision": True}],
+                     [{"id": "alpha", "statement_revision": 2}] * 2]:
+            with self.subTest(rows=rows), self.assertRaises(SystemExit):
+                self.validate(rows)
 
 
 class CatalogMetadataTests(unittest.TestCase):
@@ -92,6 +122,60 @@ class ResultOwnerBindingTests(unittest.TestCase):
             )
 
             self.assertEqual(load_results(root), [document])
+
+
+class SnapshotLakefileTests(unittest.TestCase):
+    LAKEFILE = """
+[[require]]
+name = "TauCeti"
+git = "https://github.com/TauCetiProject/TauCeti"
+rev = "9965de63baed364af97a4148480b71072a4d21e3"
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "d13f23b723b8a846827a245b89c10fc7d3f11612"
+
+[[require]]
+name = "Cli"
+git = "https://github.com/leanprover/lean4-cli"
+"""
+
+    def render(self, import_roots: set[str]) -> str:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "lakefile.toml").write_text(self.LAKEFILE, encoding="utf-8")
+            with patch(
+                "scripts.generate_site_data.consumer_subverso_rev", return_value="abc123"
+            ):
+                return benchmark_snapshot_lakefile(root, import_roots)
+
+    def test_imported_require_precedes_mathlib(self) -> None:
+        text = self.render({"Mathlib", "TauCeti"})
+        self.assertIn(
+            '[[require]]\nname = "TauCeti"\n'
+            'git = "https://github.com/TauCetiProject/TauCeti"\n'
+            'rev = "9965de63baed364af97a4148480b71072a4d21e3"\n\n'
+            '[[require]]\nname = "mathlib"\n',
+            text,
+        )
+        self.assertNotIn("Cli", text)
+
+    def test_import_root_ignores_comments_and_modifiers(self) -> None:
+        self.assertEqual(import_root("import TauCeti.Foo -- why"), "TauCeti")
+        self.assertEqual(import_root("public import TauCeti.Foo.Bar"), "TauCeti")
+        self.assertEqual(import_root("import Mathlib"), "Mathlib")
+        self.assertEqual(import_root("import all TauCeti.Foo--x"), "TauCeti")
+
+    def test_mathlib_only_snapshot_is_unchanged(self) -> None:
+        text = self.render({"Mathlib"})
+        self.assertNotIn("TauCeti", text)
+        self.assertTrue(
+            text.startswith(
+                'name = "benchmark-snapshot"\ndefaultTargets = ["BenchmarkProblems"]\n\n'
+                '[[require]]\nname = "mathlib"\n'
+            )
+        )
 
 
 class SnapshotTransformationTests(unittest.TestCase):

@@ -52,10 +52,8 @@ def theme (_name : String) (siteName : String) : Theme := {
     -- Verso emits a `<base href>` tag pointing at the site root, so all
     -- relative URLs in the page resolve against that base. Asset and nav
     -- hrefs below use plain relative paths (no leading `/` or `../`).
-    -- The home page emits its own wrappers (a full-width
-    -- `.leaderboard-root` for the hero/leaderboard plus a
-    -- `.wrap.prose.page-copy` for the intro prose), so the theme just
-    -- renders the content directly. Inner pages get the standard prose
+    -- Wide pages emit their own wrappers, so the theme renders their content
+    -- directly. Inner pages get the standard prose
     -- container from the theme.
     let pageCopy ←
       if isWide then
@@ -131,6 +129,9 @@ def theme (_name : String) (siteName : String) : Theme := {
                   <a href="https://lean-lang.org/">{{textHtml footerLinkLean}}</a>
                   <a href="https://mathlib-initiative.org/">{{textHtml footerLinkMathlibInitiative}}</a>
                   <a href="https://leanprover.zulipchat.com/">{{textHtml footerLinkZulip}}</a>
+                </div>
+                <div class="footer-row footer-row--acknowledgement">
+                  <span>{{textHtml footerAcknowledgement}}</span>
                 </div>
               </div>
             </footer>

@@ -347,7 +347,7 @@ def anchorSourceText (snapshotModule : String) (fileText : String)
   pure body.trimAscii.toString
 
 def runPageDocElab (act : DocElabM α) : TermElabM α := do
-  let ctx ← DocElabContext.fromGenreTerm (← `(Page))
+  let ctx ← DocElabContext.fromGenreTerm (← `(Page)) `LeaderboardSite.anchorDoc
   let initDocState : DocElabM.State := { highlightDeduplicationTable := .some {} }
   let initPartState : PartElabM.State := .init (Syntax.mkStrLit "Page") (Syntax.mkStrLit "Page")
   let (result, _) ← DocElabM.run ctx initDocState initPartState act
@@ -368,7 +368,7 @@ def inlineAnchorTerm (fileText : String) (problem : ProblemEntry) (hole : Hole) 
     .anon (.name anchorName),
     .named .missing (Lean.mkIdent `module) (.name moduleName)
   ]
-  let expected := Syntax.mkStrLit
+  let expected := Lean.Doc.mkVersoCodeBlockFrom .missing
     (← anchorSourceText problem.snapshotModule fileText problem.id hole)
   let terms ← runPageDocElab <| Verso.Code.External.anchor args expected
   match terms[0]? with

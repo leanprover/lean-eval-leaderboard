@@ -1,8 +1,7 @@
 import Lake
 open Lake DSL
 
-require std from git "https://github.com/leanprover/std4" @ "v4.33.0"
-require verso from git "https://github.com/leanprover/verso" @ "v4.33.0"
+require verso from git "https://github.com/leanprover/verso" @ "v4.38.0-rc1"
 
 package «lean-eval-leaderboard» where
 

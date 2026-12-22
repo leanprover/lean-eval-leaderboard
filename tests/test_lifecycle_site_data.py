@@ -4,6 +4,7 @@ import copy
 import hashlib
 import json
 import pathlib
+import tempfile
 import unittest
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from scripts.lifecycle_site_data import (
     Solution,
     _expected_replay_task_id,
     adapt_results_store,
+    attach_original_verification,
     adapt_state_projection,
     apply_state_projection_overlays,
     build_lifecycle_projection,
@@ -169,6 +171,115 @@ def solution(
 
 
 class LifecycleProjectionTests(unittest.TestCase):
+    def test_projected_release_reason_survives_without_publishing_source(self) -> None:
+        for version in (7, 8):
+            for status, reason in (
+                ("failed", "controller_interrupted"),
+                ("cancelled", "submitter_requested"),
+            ):
+                with self.subTest(version=version, status=status):
+                    raw = identity_projection_v4()
+                    raw.update(
+                        schema_version=version,
+                        result_amendment_history=[],
+                        historical_replay_series=[],
+                        historical_replay_unavailability=[],
+                        acceptance_measurements=[],
+                        model_identities=[],
+                        model_aliases=[],
+                        metadata_provenance=[{
+                            "result_id": raw["results"][0]["result_id"],
+                            "fields": {},
+                        }],
+                    )
+                    raw["results"][0].update(
+                        model_id=None,
+                        resolved_model_id=None,
+                        effective_problem_id="alpha",
+                        effective_statement_revision=1,
+                        problem_repair=None,
+                        applied_problem_repair=None,
+                        retraction=None,
+                        leaderboard_eligible=True,
+                        release={
+                            "status": status,
+                            "release_at": "2026-10-20T00:00:00.000Z",
+                            "reason": reason,
+                        },
+                    )
+                    adapted = adapt_state_projection(raw, {})
+                    expected = {**raw["results"][0]["release"], "url": None}
+                    self.assertEqual(adapted[0].release, expected)
+                    files = build_lifecycle_projection(
+                        problems=[problem("alpha")],
+                        solutions=adapted,
+                        set_definitions=[],
+                        tag_registry={},
+                        fixture={},
+                        generated_at="2026-08-20T12:00:00Z",
+                        benchmark_commit="a" * 40,
+                        state_commit=raw["source_state_commit"],
+                        state_metadata=raw,
+                        site_base_url="https://example.test/eval/",
+                    )
+                    published = files["v2/problems/alpha.json"]["solutions"][0]
+                    self.assertEqual(published["release"], expected)
+                    self.assertEqual(
+                        published["public_solution"],
+                        {"available": False, "url": None},
+                    )
+                    self.assertNotIn("submitted_source_url", published["provenance"])
+
+    def test_original_verification_survives_state_merge_without_private_source_link(self) -> None:
+        raw = identity_projection_v4()
+        state_solution = adapt_state_projection(raw, {})[0]
+        base = copy.deepcopy(state_solution)
+        base.provenance = {
+            "benchmark_commit": "a" * 40,
+            "intake": {"kind": "server", "submission_id": "server-id"},
+            "submission": {"kind": "github_repo", "public": False, "repo": "alice/private", "ref": "b" * 40},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "verification").mkdir()
+            evidence = {"schema_version": 1, "result_id": base.result_id, "benchmark_commit": "a" * 40, "run_id": 123, "run_attempt": 2}
+            path = root / "verification" / f"{base.result_id}.json"
+            path.write_text(json.dumps(evidence))
+            attach_original_verification([state_solution], [base], root, "c" * 40)
+            self.assertEqual(state_solution.provenance["intake"]["kind"], "server")
+            self.assertEqual(state_solution.provenance["verification_url"], "https://github.com/leanprover/lean-eval-submissions/actions/runs/123/attempts/2")
+            self.assertNotIn("submitted_source_url", state_solution.provenance)
+            self.assertNotIn("alice/private", json.dumps(state_solution.provenance))
+            self.assertEqual(state_solution.canonical_model_id, base.canonical_model_id)
+            # Current submission receipts also record the selected toolchain.
+            for toolchain in ("leanprover/lean4:v4.35.0", "leanprover/lean4:v4.36.0-rc2"):
+                path.write_text(json.dumps({**evidence, "toolchain": toolchain}))
+                attach_original_verification([state_solution], [base], root, "c" * 40)
+                self.assertEqual(state_solution.provenance["verification_url"], "https://github.com/leanprover/lean-eval-submissions/actions/runs/123/attempts/2")
+            for extra in ({"toolchain": None}, {"toolchain": "nightly"}, {"toolchain": True}, {"unrecognized": "field"}):
+                path.write_text(json.dumps({**evidence, **extra}))
+                with self.assertRaises(SystemExit):
+                    attach_original_verification([state_solution], [base], root, "c" * 40)
+            for field, invalid in [("benchmark_commit", "d" * 40), ("result_id", "r2_" + "e" * 64), ("run_id", True), ("run_attempt", 0)]:
+                with self.subTest(field=field):
+                    bad = {**evidence, field: invalid}
+                    path.write_text(json.dumps(bad))
+                    with self.assertRaises(SystemExit):
+                        attach_original_verification([state_solution], [base], root, "c" * 40)
+
+    def test_public_source_and_missing_historical_run(self) -> None:
+        base = adapt_state_projection(identity_projection_v4(), {})[0]
+        base.provenance = {
+            "benchmark_commit": "a" * 40,
+            "intake": {"kind": "issue", "issue_number": 42},
+            "submission": {"kind": "github_repo", "public": True, "repo": "alice/proofs", "ref": "b" * 40},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            attach_original_verification([base], [base], pathlib.Path(directory), "c" * 40)
+        self.assertEqual(base.provenance["submitted_source_url"], "https://github.com/alice/proofs/tree/" + "b" * 40)
+        self.assertNotIn("verification_url", base.provenance)
+        self.assertTrue(base.provenance["results_url"].endswith("/results/alice.json"))
+
     def build(self):
         problems = [
             problem("alpha", tags=("annals",)),
@@ -360,6 +471,7 @@ class LifecycleProjectionTests(unittest.TestCase):
                 "url": None,
             },
         )
+
         withheld = copy.deepcopy(raw)
         withheld["results"][0]["release"] = None
         self.assertEqual(
@@ -413,6 +525,55 @@ class LifecycleProjectionTests(unittest.TestCase):
         )
         self.assertEqual(released.release["status"], "released")
         self.assertEqual(released.release["url"], release_url)
+
+    def test_public_state_projection_accepts_counter_not_reported(self) -> None:
+        raw = {
+            "schema_version": 1,
+            "environment": "production",
+            "source_state_commit": "e" * 40,
+            "source_event_count": 8,
+            "source_digest": "f" * 64,
+            "results": [{
+                "result_id": result_id("alice", "Example Model Revision A", "alpha", 1),
+                "problem_id": "alpha",
+                "statement_revision": 1,
+                "declared_model": "Example Model Revision A",
+                "submitter": "alice",
+                "accepted_at": "2026-08-20T00:00:00Z",
+                "acceptance_event_id": "0198abcd-0000-7000-8000-000000000001",
+                "recorded_at": "2026-08-20T00:00:01Z",
+                "record_event_id": "0198abcd-0000-7000-8000-000000000002",
+                "benchmark_commit": "a" * 40,
+                "production_metadata": {},
+                "replay": {
+                    "status": "accepted",
+                    "reason": None,
+                    "attempt": 1,
+                    "checker": "lean4lean",
+                    "checker_wall_time_ms": 20,
+                    "checker_retired_instructions": None,
+                    "checker_retired_instructions_unavailable_reason": "counter_not_reported",
+                    "build_wall_time_ms": 40,
+                    "build_retired_instructions": None,
+                    "build_retired_instructions_unavailable_reason": "counter_not_reported",
+                    "lines_of_code": 12,
+                    "file_count": 1,
+                },
+                "release": {
+                    "status": "scheduled",
+                    "release_at": "2026-10-20T00:00:00Z",
+                    "reason": None,
+                },
+                "public_solution": {"available": False, "url": None},
+            }],
+        }
+
+        adapted = adapt_state_projection(raw, {})
+
+        self.assertEqual(
+            adapted[0].measurements[0]["checker_retired_instructions_unavailable_reason"],
+            "counter_not_reported",
+        )
 
     def test_public_state_projection_rejects_private_internal_fields(self) -> None:
         raw = {
@@ -492,7 +653,7 @@ class LifecycleProjectionTests(unittest.TestCase):
         self.assertEqual(published_alias["model_id"], raw["model_identities"][0]["model_id"])
         self.assertFalse(
             any(
-                "no reviewed State model alias" in limitation
+                "same model may appear under more than one name" in limitation
                 for limitation in files["v2/index.json"]["data_limitations"]
             )
         )
@@ -520,7 +681,7 @@ class LifecycleProjectionTests(unittest.TestCase):
         )
         self.assertTrue(
             any(
-                "no reviewed State model alias" in limitation
+                "same model may appear under more than one name" in limitation
                 for limitation in mixed_files["v2/index.json"]["data_limitations"]
             )
         )

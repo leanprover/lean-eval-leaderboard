@@ -13,6 +13,7 @@ import hashlib
 import json
 import pathlib
 import re
+import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -90,6 +91,7 @@ HISTORICAL_UNAVAILABLE_REASONS = {
     "execution_profile_permanently_unavailable",
 }
 COUNTER_UNAVAILABLE_REASONS = {
+    "counter_not_reported",
     "counter_not_supported", "counter_permission_denied",
 }
 HISTORICAL_REPLAY_SERIES_FIELDS = {
@@ -281,7 +283,7 @@ def build_model_identity_index(raw: dict[str, Any] | None) -> ModelIdentityIndex
 
     if raw is None or raw.get("schema_version") == 1:
         return EMPTY_MODEL_IDENTITY_INDEX
-    if raw.get("schema_version") not in {4, 5, 6}:
+    if raw.get("schema_version") not in {4, 5, 6, 7, 8}:
         raise SystemExit("State domain: unsupported schema_version")
     identities: dict[str, dict[str, Any]] = {}
     identity_fields = {
@@ -549,10 +551,13 @@ def _replay_projection_view(
     if measurement_identity is not None:
         status = replay["status"]
         reason = replay["reason"]
+        unavailable_reasons = HISTORICAL_UNAVAILABLE_REASONS
+        if measurement_identity.get("fetch_method") == "archive":
+            unavailable_reasons = unavailable_reasons | {"archive_permanently_unrecoverable"}
         expected_reasons = (
             HISTORICAL_FAILURE_REASONS
             if status == "failed"
-            else HISTORICAL_UNAVAILABLE_REASONS
+            else unavailable_reasons
             if status == "unavailable"
             else None
         )
@@ -659,7 +664,7 @@ def adapt_state_projection(
     if raw is None:
         return []
     version = raw.get("schema_version")
-    if version not in {1, 4, 5, 6}:
+    if version not in {1, 4, 5, 6, 7, 8}:
         raise SystemExit("State domain: unsupported schema_version")
     if raw.get("environment") not in {"production", "staging"}:
         raise SystemExit("State domain: invalid environment")
@@ -674,17 +679,19 @@ def adapt_state_projection(
         "source_event_count", "source_digest", "results",
     }
     expected_top_fields = common_fields
-    if version in {4, 5, 6}:
+    if version in {4, 5, 6, 7, 8}:
         expected_top_fields |= {
             "result_overlays", "model_identities", "model_aliases",
             "model_identity_history",
         }
-    if version in {5, 6}:
+    if version in {5, 6, 7, 8}:
         expected_top_fields.add("result_amendment_history")
-    if version == 6:
+    if version in {6, 7, 8}:
         expected_top_fields |= {
             "historical_replay_series", "historical_replay_unavailability",
         }
+    if version in {7, 8}:
+        expected_top_fields |= {"acceptance_measurements", "metadata_provenance"}
     if set(raw) != expected_top_fields:
         raise SystemExit("State projection: invalid top-level fields")
     identity_index = (
@@ -700,9 +707,9 @@ def adapt_state_projection(
             "record_event_id", "benchmark_commit", "production_metadata", "replay",
             "release", "public_solution",
         }
-        if version in {4, 5, 6}:
+        if version in {4, 5, 6, 7, 8}:
             required |= {"model_id", "resolved_model_id"}
-        if version in {5, 6}:
+        if version in {5, 6, 7, 8}:
             required |= {
                 "effective_problem_id", "effective_statement_revision",
                 "problem_repair", "applied_problem_repair", "retraction",
@@ -725,7 +732,7 @@ def adapt_state_projection(
         state_resolution = identity_index.aliases.get(
             (str(result["submitter"]).lower(), raw_declared)
         )
-        if version in {4, 5, 6}:
+        if version in {4, 5, 6, 7, 8}:
             projected_resolution = (
                 result["model_id"], result["resolved_model_id"]
             )
@@ -752,7 +759,7 @@ def adapt_state_projection(
                 "status": release["status"],
                 "release_at": release.get("release_at"),
                 "url": release_url,
-                "reason": release.get("reason_code"),
+                "reason": release.get("reason"),
             }
             if release is not None
             # Modern State records a scheduled choice atomically with its
@@ -765,12 +772,12 @@ def adapt_state_projection(
                 result_id=result["result_id"],
                 problem_id=(
                     result["effective_problem_id"]
-                    if version in {5, 6}
+                    if version in {5, 6, 7, 8}
                     else result["problem_id"]
                 ),
                 statement_revision=(
                     result["effective_statement_revision"]
-                    if version in {5, 6}
+                    if version in {5, 6, 7, 8}
                     else result["statement_revision"]
                 ),
                 declared_model=declared,
@@ -781,7 +788,7 @@ def adapt_state_projection(
                 acceptance_event_id=result["acceptance_event_id"],
                 retracted=(
                     not result["leaderboard_eligible"]
-                    if version in {5, 6}
+                    if version in {5, 6, 7, 8}
                     else False
                 ),
                 metadata=_metadata_fields(
@@ -834,6 +841,60 @@ def merge_solutions(primary: list[Solution], fallback: list[Solution]) -> list[S
     return sorted(merged.values(), key=_acceptance_key)
 
 
+def attach_original_verification(
+    solutions: list[Solution],
+    base_solutions: list[Solution],
+    results_repo: pathlib.Path,
+    results_commit: str,
+) -> None:
+    """Attach public intake and trusted original-run evidence without changing credit."""
+
+    base_by_id = {solution.result_id: solution for solution in base_solutions}
+    for solution in solutions:
+        base = base_by_id.get(solution.result_id)
+        if base is None:
+            continue
+        provenance = solution.provenance
+        provenance["intake"] = dict(base.provenance["intake"])
+        provenance["results_url"] = (
+            f"https://github.com/leanprover/lean-eval-submissions/blob/{results_commit}"
+            f"/results/{quote(base.submitter.lower(), safe='')}.json"
+        )
+        submission = base.provenance["submission"]
+        if submission.get("public") is True:
+            if submission["kind"] == "github_repo":
+                provenance["submitted_source_url"] = (
+                    f"https://github.com/{submission['repo']}/tree/{submission['ref']}"
+                )
+            elif submission["kind"] == "gist":
+                provenance["submitted_source_url"] = (
+                    f"https://gist.github.com/{submission['repo']}/{submission['ref']}"
+                )
+        path = results_repo / "verification" / f"{solution.result_id}.json"
+        if not path.exists():
+            continue
+        evidence = json.loads(path.read_text(encoding="utf-8"))
+        required_fields = {"schema_version", "result_id", "benchmark_commit", "run_id", "run_attempt"}
+        if (
+            not isinstance(evidence, dict)
+            or set(evidence) not in (required_fields, required_fields | {"toolchain"})
+            or type(evidence["schema_version"]) is not int
+            or evidence["schema_version"] != 1
+            or evidence["result_id"] != solution.result_id
+            or evidence["benchmark_commit"] != base.provenance["benchmark_commit"]
+            or any(type(evidence[key]) is not int or evidence[key] <= 0 for key in ("run_id", "run_attempt"))
+            or ("toolchain" in evidence and (
+                not isinstance(evidence["toolchain"], str)
+                or re.fullmatch(r"leanprover/lean4:v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:rc|beta)[0-9]+)?", evidence["toolchain"]) is None
+            ))
+        ):
+            raise SystemExit(f"{path}: invalid original verification evidence")
+        provenance["verification_url"] = (
+            "https://github.com/leanprover/lean-eval-submissions/actions/runs/"
+            f"{evidence['run_id']}/attempts/{evidence['run_attempt']}"
+        )
+
+
 def apply_state_projection_overlays(
     solutions: list[Solution], raw: dict[str, Any] | None
 ) -> list[Solution]:
@@ -842,7 +903,7 @@ def apply_state_projection_overlays(
     if raw is None or raw.get("schema_version") == 1:
         return solutions
     version = raw.get("schema_version")
-    if version not in {4, 5, 6}:
+    if version not in {4, 5, 6, 7, 8}:
         raise SystemExit("State domain: unsupported schema_version")
     by_result = {solution.result_id: solution for solution in solutions}
     if len(by_result) != len(solutions):
@@ -850,7 +911,7 @@ def apply_state_projection_overlays(
 
     seen_overlays: set[str] = set()
     expected_overlay_fields = STATE_OVERLAY_FIELDS | (
-        STATE_AMENDMENT_FIELDS if version in {5, 6} else set()
+        STATE_AMENDMENT_FIELDS if version in {5, 6, 7, 8} else set()
     )
     for overlay in raw["result_overlays"]:
         if not isinstance(overlay, dict) or set(overlay) != expected_overlay_fields:
@@ -868,12 +929,12 @@ def apply_state_projection_overlays(
             or not isinstance(overlay["metadata"], dict)
         ):
             raise SystemExit("State projection: result overlay identity mismatch")
-        solution.metadata = dict(overlay["metadata"])
+        solution.metadata = {**solution.metadata, **overlay["metadata"]}
         solution.provenance["state_claim_event_id"] = overlay["claim_event_id"]
         solution.provenance["state_mutation_event_id"] = overlay[
             "mutation_event_id"
         ]
-        if version in {5, 6}:
+        if version in {5, 6, 7, 8}:
             if (
                 not isinstance(overlay["effective_problem_id"], str)
                 or type(overlay["effective_statement_revision"]) is not int
@@ -887,7 +948,7 @@ def apply_state_projection_overlays(
             ]
             solution.retracted = not overlay["leaderboard_eligible"]
 
-    if version != 6:
+    if version not in {6, 7, 8}:
         return solutions
 
     def expected_historical_visibility(result_id_value: str) -> str:
@@ -940,7 +1001,12 @@ def apply_state_projection_overlays(
     transition_event_ids: set[str] = set()
     series_order: list[tuple[str, str, str, str]] = []
     for series in raw["historical_replay_series"]:
-        if not isinstance(series, dict) or set(series) != HISTORICAL_REPLAY_SERIES_FIELDS:
+        if (
+            not isinstance(series, dict)
+            or set(series) != HISTORICAL_REPLAY_SERIES_FIELDS | (
+                {"fetch_method"} if version == 8 else set()
+            )
+        ):
             raise SystemExit("State projection: invalid historical replay series fields")
         result_id_value = series["result_id"]
         replay_task_id = series["replay_task_id"]
@@ -971,6 +1037,20 @@ def apply_state_projection_overlays(
         ):
             raise SystemExit("State projection: invalid historical replay series")
         validate_historical_identity(series, result_id_value)
+        if version == 8:
+            fetch = series["fetch_method"]
+            reason = (
+                series["replay"].get("reason")
+                if isinstance(series["replay"], dict) else None
+            )
+            if (
+                not isinstance(fetch, str) or fetch not in {"git", "archive"}
+                or (series["source_visibility"] == "private" and fetch != "archive")
+                or (series["source_visibility"] == "public" and fetch == "archive"
+                    and reason == "source_ref_permanently_unavailable")
+                or (fetch != "archive" and reason == "archive_permanently_unrecoverable")
+            ):
+                raise SystemExit("State projection: invalid historical fetch method or reason")
         seen_series.add(identity)
         transition_event_ids.add(series["transition_event_id"])
         series_order.append(
@@ -990,7 +1070,9 @@ def apply_state_projection_overlays(
     for disposition in raw["historical_replay_unavailability"]:
         if (
             not isinstance(disposition, dict)
-            or set(disposition) != HISTORICAL_REPLAY_UNAVAILABILITY_FIELDS
+            or set(disposition) != HISTORICAL_REPLAY_UNAVAILABILITY_FIELDS | (
+                {"fetch_method"} if version == 8 else set()
+            )
         ):
             raise SystemExit("State projection: invalid historical disposition fields")
         result_id_value = disposition["result_id"]
@@ -1028,6 +1110,17 @@ def apply_state_projection_overlays(
             if disposition["source_visibility"] == "public"
             else ("archive_not_found", None)
         )
+        if version == 8:
+            fetch = disposition["fetch_method"]
+            if disposition["reason"] == "archive_permanently_unrecoverable":
+                expected_disposition = (
+                    "archive_permanently_unrecoverable",
+                    "accepted_archive_permanently_unrecoverable_after_review",
+                )
+                if fetch != "archive":
+                    raise SystemExit("State projection: archive loss has a nonarchive method")
+            elif fetch != ("git" if disposition["source_visibility"] == "public" else "archive"):
+                raise SystemExit("State projection: historical disposition changed fetch method")
         if (disposition["reason"], disposition["rationale"]) != expected_disposition:
             raise SystemExit("State projection: invalid historical disposition")
         disposition_order.append(result_id_value)
@@ -1052,7 +1145,7 @@ def apply_state_projection_overlays(
                         "source_visibility", "replay_task_id",
                         "measurement_config_digest", "execution_profile_digest",
                         "updated_at", "transition_event_id",
-                    )
+                    ) + (("fetch_method",) if version == 8 else ())
                 },
             )
             measurements.append(measurement)
@@ -1076,6 +1169,46 @@ def apply_state_projection_overlays(
         }
         solution.measurements = []
     return solutions
+
+
+def apply_acceptance_measurements(solutions: list[Solution], raw: dict[str, Any] | None) -> None:
+    if raw is None or raw.get("schema_version") not in {7, 8}:
+        return
+    try:
+        from scripts.validate_lifecycle_site_data import validate_acceptance_measurement, ContractError
+    except ModuleNotFoundError:
+        from validate_lifecycle_site_data import validate_acceptance_measurement, ContractError
+    by_id = {s.result_id: s for s in solutions}
+    seen = set()
+    for measurement in raw["acceptance_measurements"]:
+        solution = by_id.get(measurement.get("result_id")) if isinstance(measurement, dict) and isinstance(measurement.get("result_id"), str) else None
+        try:
+            if solution is None:
+                raise ContractError("result is absent from this snapshot")
+            validate_acceptance_measurement(measurement, solution.result_id, "acceptance measurement")
+            key = (measurement["result_id"], measurement["series"], measurement["workflow_run_id"], measurement["attempt"])
+            if key in seen:
+                raise ContractError("duplicate attempt")
+            if solution.submitter.lower() != measurement["owner_login"] or solution.declared_model != measurement["declared_model"] or solution.provenance["benchmark_commit"] != measurement["benchmark_commit"]:
+                raise ContractError("measurement disagrees with the accepted result")
+            seen.add(key)
+        except (ContractError, TypeError, KeyError) as error:
+            print(f"Skipping acceptance measurement: {error}", file=sys.stderr)
+            continue
+        solution.measurements.append(dict(measurement))
+    # Values come from the current State result, never historical snapshots.
+    for record in raw["metadata_provenance"]:
+        solution = by_id.get(record["result_id"])
+        if solution is None:
+            print("Skipping metadata provenance for a result absent from this snapshot", file=sys.stderr)
+            continue
+        for key, origin in record["fields"].items():
+            if key in solution.metadata:
+                solution.metadata[key] = {
+                    **solution.metadata[key],
+                    "provenance": "declared-at-submission" if origin["initial"] else "backfilled",
+                    "event_id": origin["event_id"], "recorded_at": origin["recorded_at"],
+                }
 
 
 def _scope_problem_ids(
@@ -1332,28 +1465,21 @@ def build_lifecycle_projection(
     limitations: list[str] = []
     if not state_commit:
         limitations.append(
-            "The redacted production State projection was unavailable; base results were adapted and replay/release states are explicitly unavailable."
+            "Some result details are temporarily unavailable."
         )
     elif any(
         solution.provenance.get("source") == "base-results-store"
         for solution in solutions
     ):
         limitations.append(
-            "Results absent from modern State result materialization were adapted from the immutable base-results store. Historical replay or disposition evidence is applied where State supplies it; otherwise replay is explicitly unavailable, and release remains unavailable."
-        )
-    if not any(
-        lifecycle["status_history"] or lifecycle["statement_revisions"]
-        for lifecycle in problem_lifecycles.values()
-    ):
-        limitations.append(
-            "The pinned catalog records no lifecycle history for any visible problem; current fields are reported separately and no history entry is fabricated."
+            "Some older results do not include replay or source-release information."
         )
     published_model_aliases = list(model_aliases) or fixture.get(
         "model_aliases", []
     )
     if any(not solution.model_identity_reviewed for solution in solutions):
         limitations.append(
-            "Some results have no reviewed State model alias; their normalized declared model labels are used as fallback credit identities."
+            "The same model may appear under more than one name while model names are being consolidated."
         )
 
     files: dict[str, Any] = {}
@@ -1455,14 +1581,6 @@ def build_lifecycle_projection(
         problem_solutions = [item for item in solutions if item.problem_id == problem.id]
         lifecycle = problem_lifecycles[problem.id]
         problem_limitations = list(limitations)
-        if not lifecycle["status_history"]:
-            problem_limitations.append(
-                "No status transition history is recorded for this problem; current_status is reported separately and no history entry is fabricated."
-            )
-        if not lifecycle["statement_revisions"]:
-            problem_limitations.append(
-                "No statement revision history is recorded for this problem; statement_revision is reported separately and no history entry is fabricated."
-            )
         files[f"v2/problems/{problem.id}.json"] = {
             "schema_version": 2,
             "generated_at": generated_at,

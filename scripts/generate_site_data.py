@@ -20,8 +20,10 @@ import tomllib
 try:
     from scripts.lifecycle_site_data import (
         adapt_results_store,
+        attach_original_verification,
         adapt_state_projection,
         apply_state_projection_overlays,
+        apply_acceptance_measurements,
         build_lifecycle_projection,
         build_model_identity_index,
         load_preview_fixture,
@@ -35,8 +37,10 @@ try:
 except ModuleNotFoundError:
     from lifecycle_site_data import (
         adapt_results_store,
+        attach_original_verification,
         adapt_state_projection,
         apply_state_projection_overlays,
+        apply_acceptance_measurements,
         build_lifecycle_projection,
         build_model_identity_index,
         load_preview_fixture,
@@ -331,6 +335,34 @@ def load_manifest(manifest_dir: pathlib.Path, benchmark_repo: pathlib.Path) -> l
     return problems
 
 
+def validate_generated_revisions(benchmark_repo: pathlib.Path, problems: list[Problem]) -> None:
+    """Never label an old generated statement with a newer manifest revision."""
+    path = benchmark_repo / "generated" / "index.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"Cannot validate generated statement revisions in {path}: {error}") from error
+    if not isinstance(rows, list) or any(
+        not isinstance(row, dict) or not isinstance(row.get("id"), str)
+        or type(row.get("statement_revision")) is not int
+        for row in rows
+    ):
+        raise SystemExit(f"Invalid generated statement revisions in {path}")
+    revisions = {row["id"]: row["statement_revision"] for row in rows}
+    if len(revisions) != len(rows):
+        raise SystemExit(f"Duplicate problem ids in {path}")
+    stale = [
+        f"{problem.id} (manifest {problem.statement_revision}, generated {revisions.get(problem.id, 'missing')})"
+        for problem in problems
+        if revisions.get(problem.id) != problem.statement_revision
+    ]
+    if stale:
+        raise SystemExit(
+            "Generated statement revisions are stale: " + "; ".join(stale)
+            + ". Wait for 'Regenerate generated/ on main' to finish before advancing or publishing the snapshot."
+        )
+
+
 def write_json(path: pathlib.Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -432,14 +464,82 @@ def consumer_subverso_rev() -> str:
     raise SystemExit(f"No subverso package in Verso's lake-manifest at {url}")
 
 
-def benchmark_snapshot_lakefile(benchmark_repo: pathlib.Path) -> str:
+IMPORT_LINE_RE = re.compile(r"^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(?P<module>[^\s-]+)")
+
+
+def import_root(line: str) -> str:
+    """The first component of the module named by an `import` line, ignoring a
+    trailing comment and any `public`/`meta`/`all` modifiers."""
+    match = IMPORT_LINE_RE.match(line)
+    if match is None:
+        raise SystemExit(f"Could not parse import line: {line!r}")
+    return match.group("module").split(".", 1)[0]
+
+
+def benchmark_extra_requires(
+    benchmark_repo: pathlib.Path, import_roots: set[str]
+) -> list[tuple[str, str, str]]:
+    """The benchmark's non-Mathlib git requires that some problem imports.
+
+    Mirrors lean-eval-generator's rule for generated workspaces: a require is
+    needed iff its name is the first component of an imported module (for
+    example `import TauCeti.Foo` needs the `TauCeti` require). Tooling requires
+    such as `Cli` are never imported by a problem, so they are left out.
+    Returned in the benchmark lakefile's order as `(name, git, rev)`."""
+    lakefile = benchmark_repo / "lakefile.toml"
+    data = tomllib.loads(lakefile.read_text(encoding="utf-8"))
+    extras: list[tuple[str, str, str]] = []
+    for req in data.get("require", []):
+        name = str(req.get("name", ""))
+        if name == "mathlib" or name not in import_roots:
+            continue
+        git, rev = req.get("git"), req.get("rev")
+        unsupported = sorted(set(req) - {"name", "git", "rev"})
+        if not (isinstance(git, str) and git.strip() and isinstance(rev, str) and rev.strip()):
+            raise SystemExit(f"{lakefile}: imported require {name!r} needs a git url and rev")
+        if unsupported:
+            raise SystemExit(
+                f"{lakefile}: imported require {name!r} uses unsupported fields {unsupported}"
+            )
+        extras.append((name, git.strip(), rev.strip()))
+    return extras
+
+
+def toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def benchmark_snapshot_lakefile(
+    benchmark_repo: pathlib.Path, import_roots: set[str] = frozenset()
+) -> str:
     mathlib_git, mathlib_rev = benchmark_mathlib_require(benchmark_repo)
     subverso_rev = consumer_subverso_rev()
+    benchmark_config = tomllib.loads(
+        (benchmark_repo / "lakefile.toml").read_text(encoding="utf-8")
+    )
+    # Snapshot fragments retain the benchmark's legacy visibility rules.
+    legacy_options = []
+    if benchmark_config.get("allowNonModules") is True:
+        legacy_options.append("allowNonModules = true")
+    # Extra requires come before Mathlib: Lake takes shared transitive
+    # dependencies (batteries, aesop, ...) from the later require, and those
+    # must be Mathlib's, as in the benchmark's own lakefile.
+    extra_lines: list[str] = []
+    for name, git, rev in benchmark_extra_requires(benchmark_repo, set(import_roots)):
+        extra_lines += [
+            "[[require]]",
+            f"name = {toml_string(name)}",
+            f"git = {toml_string(git)}",
+            f"rev = {toml_string(rev)}",
+            "",
+        ]
     return "\n".join(
         [
             'name = "benchmark-snapshot"',
             'defaultTargets = ["BenchmarkProblems"]',
+            *legacy_options,
             "",
+            *extra_lines,
             "[[require]]",
             'name = "mathlib"',
             f'git = "{mathlib_git}"',
@@ -885,9 +985,15 @@ def write_benchmark_snapshot(benchmark_repo: pathlib.Path, problems: list[Proble
         shutil.rmtree(BENCHMARK_SNAPSHOT_ROOT)
     BENCHMARK_SNAPSHOT_ROOT.mkdir(parents=True, exist_ok=True)
 
+    import_roots = {
+        import_root(line)
+        for problem in problems
+        if problem.visible
+        for line in source_file_imports(benchmark_repo, problem.module)
+    }
     write_text(
         BENCHMARK_SNAPSHOT_ROOT / "lakefile.toml",
-        benchmark_snapshot_lakefile(benchmark_repo),
+        benchmark_snapshot_lakefile(benchmark_repo, import_roots),
     )
     shutil.copy2(benchmark_repo / "lean-toolchain", BENCHMARK_SNAPSHOT_ROOT / "lean-toolchain")
 
@@ -1365,6 +1471,7 @@ def main() -> int:
         raise SystemExit(f"Benchmark manifest directory not found: {manifest_dir}")
 
     problems = load_manifest(manifest_dir, benchmark_repo)
+    validate_generated_revisions(benchmark_repo, problems)
     raw_results = load_results(results_root)
 
     normalized_files = [
@@ -1420,6 +1527,8 @@ def main() -> int:
     )
     solutions = merge_solutions(state_solutions, fallback_solutions)
     apply_state_projection_overlays(solutions, state_projection)
+    apply_acceptance_measurements(solutions, state_projection)
+    attach_original_verification(solutions, fallback_solutions, results_repo, git_head(results_repo))
     lifecycle_files = build_lifecycle_projection(
         problems=problems,
         solutions=solutions,

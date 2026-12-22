@@ -41,6 +41,9 @@ jobs:
       - name: Test snapshot generator
         run: python3 -m unittest discover -s tests
 
+      - name: Test compute comparison behavior
+        run: node --test tests/compute-stats.test.cjs
+
       - name: Checkout benchmark repo at the snapshot's pinned commit
         # site-data/leaderboard.json is regenerated each deploy from the
         # results store. The generator needs the benchmark repo for problem
@@ -72,6 +75,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: leanprover/lean-eval-state
+          ref: main
+          fetch-depth: 0
           path: lean-eval-state
           ssh-key: ${{ secrets.PRODUCTION_STATE_READ_KEY }}
           persist-credentials: false
@@ -113,6 +118,12 @@ jobs:
             benchmark-snapshot/.lake/packages
             benchmark-snapshot/.lake/build
           key: ${{ runner.os }}-snapshot-lake-${{ hashFiles('benchmark-snapshot/lean-toolchain', 'benchmark-snapshot/lakefile.toml', 'benchmark-snapshot/BenchmarkProblems.lean', 'benchmark-snapshot/BenchmarkProblems/**/*.lean') }}
+
+      # Cached dependency checkouts can retain deleted branch names that
+      # conflict with new upstream refs. Lake invokes git fetch; enable pruning
+      # for both the site and snapshot dependency updates on this runner.
+      - name: Prune stale dependency refs during fetch
+        run: git config --global fetch.prune true
 
       - name: Fetch Lake dependencies
         run: lake update
@@ -156,6 +167,19 @@ jobs:
               | sed 's|^BenchmarkProblems/||;s|\.lean$||' \
               | awk '{printf "+BenchmarkProblems.%s:highlighted\n", $1}'
           )
+          # Download TauCeti's build outputs instead of compiling it, for
+          # benchmark commits that ship the script (see lean-eval's
+          # scripts/fetch_dependency_caches.sh); `--restore` fails if any
+          # TauCeti module would have to be compiled. GITHUB_ENV is cleared so
+          # the script prints the settings for this step rather than later
+          # ones, and the output is captured first so a failure stops the step.
+          if [ -f ../lean-eval-benchmark/scripts/fetch_dependency_caches.sh ]; then
+            cache_env="$(env -u GITHUB_ENV bash ../lean-eval-benchmark/scripts/fetch_dependency_caches.sh --restore .)"
+            eval "$cache_env"
+          elif jq -e '.packages[] | select(.name == "TauCeti")' lake-manifest.json > /dev/null; then
+            echo "::error::The snapshot requires TauCeti but the benchmark has no scripts/fetch_dependency_caches.sh to download its build outputs."
+            exit 1
+          fi
           lake build BenchmarkProblems subverso-extract-mod "${highlighted_targets[@]}"
 
       - name: Produce and validate the redacted public State projection
@@ -163,11 +187,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          projection_version=$(python3 scripts/verify_state_contract.py --state-root lean-eval-state)
+          case "$projection_version" in 7|8) ;; *) exit 1 ;; esac
           state_commit="$(git -C lean-eval-state rev-parse HEAD)"
           python3 lean-eval-state/scripts/public_projection.py \
             --root lean-eval-state \
             --state-commit "$state_commit" \
-            --schema-version 6 \
+            --schema-version "$projection_version" \
             --output "$RUNNER_TEMP/public-state.json"
           python3 lean-eval-state/scripts/public_projection.py \
             --validate "$RUNNER_TEMP/public-state.json"
@@ -233,7 +259,7 @@ jobs:
           if [ "${{ github.ref }}" = 'refs/heads/main' ]; then
             test -f _site/site-data/public-state.json
             jq --exit-status \
-              '.schema_version == 6 and .environment == "production" and (.source_state_commit | test("^[0-9a-f]{40}$")) and (.model_identities | type == "array") and (.model_aliases | type == "array") and (.model_identity_history | type == "array") and (.historical_replay_series | type == "array") and (.historical_replay_unavailability | type == "array")' \
+              '(.schema_version == 7 or .schema_version == 8) and .environment == "production" and (.source_state_commit | test("^[0-9a-f]{40}$")) and (.model_identities | type == "array") and (.model_aliases | type == "array") and (.model_identity_history | type == "array") and (.historical_replay_series | type == "array") and (.historical_replay_unavailability | type == "array") and (.acceptance_measurements | type == "array") and (.metadata_provenance | type == "array")' \
               _site/site-data/public-state.json
             if rg -n '"(source_repository|source_commit|source_ref|archive_[^"]*|submission_id|nonce_digest|[^"]*crosswalk[^"]*|plan_sha256|authority_[^"]*|evidence_[^"]*)"[[:space:]]*:' \
                 _site/site-data/public-state.json; then

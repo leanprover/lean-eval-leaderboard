@@ -25,13 +25,25 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertIn("lifecycle_problem_pages%", site)
         self.assertIn("preview_problem_pages%", site)
         theme = (REPO_ROOT / "SiteTheme.lean").read_text()
+        style = (REPO_ROOT / "static/style.css").read_text()
         self.assertIn("isLegacyFront", theme)
         self.assertIn('"home-page legacy-page"', theme)
-        self.assertIn("LeanEval lifecycle-aware leaderboard", page)
+        self.assertIn(".legacy-page article > h1 { display: none; }", style)
+        self.assertNotIn(".home-page article > h1 { display: none; }", style)
+        self.assertIn("LeanEval lifecycle-aware leaderboard preview", page)
         self.assertIn('aria-live="polite"', page)
         self.assertIn("aria-label={{heading}}", page)
         self.assertNotIn('<h1 id="lifecycle-title">', page)
-        self.assertIn('href="legacy/"', page)
+        self.assertNotIn('href="legacy/"', page)
+        self.assertNotIn(
+            "Lifecycle-aware standings, problem histories, recent solutions, and replay status.",
+            page,
+        )
+        self.assertIn('appShell false "front"', page)
+        self.assertIn("frontIntro.toPart.content", page)
+        self.assertIn('appShell false "problems"', page)
+        self.assertIn("problemsIntro.toPart.content", page)
+        self.assertIn('divBlock "wrap prose page-copy" problemsIntro.toPart.content', page)
         self.assertIn('data-lifecycle-group-tab="open-problems"', page)
         self.assertNotIn('data-lifecycle-group-tab="open-conjectures"', page)
         self.assertNotIn("Open conjectures", page)
@@ -46,6 +58,8 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertIn('headingBlock "Problem statement"', page)
         self.assertIn('"wrap prose lifecycle-problem-statement"', page)
         self.assertIn("problemStatementBlocks", page)
+        self.assertIn("#[backLink, statement, appShell", page)
+        self.assertIn('if view == "problem" then .seq #[] else groupTabs', page)
         self.assertIn("def problemStatementBlocks", detail)
         self.assertIn("optionalParagraph problemsNotesLabel notesText", detail)
         self.assertIn("sourceParagraph sourceText", detail)
@@ -66,8 +80,23 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertIn("history.replaceState", client)
         self.assertIn('tags:', client)
         self.assertIn('["unique", "first", "total"]', client)
+        self.assertNotIn('id: "lifecycle-sort"', client)
+        self.assertIn('className: "lifecycle-sort-button"', client)
+        self.assertIn('"aria-sort"', client)
+        self.assertIn('text: arrow', client)
+        self.assertIn('direction: !showStandings', client)
         self.assertIn("recent-solutions.xml", client)
         self.assertIn("No open problems are published in this group yet.", client)
+        self.assertIn('heading(2, "About these results")', client)
+        self.assertNotIn('heading(2, "Data limitations")', client)
+        self.assertIn('var showStandings = view !== "problems";', client)
+        self.assertIn('var showProblems = view !== "front";', client)
+        self.assertIn('var showPolicy = view !== "front" && view !== "problems";', client)
+        self.assertIn('problemsTable(filtered, view !== "problems")', client)
+        self.assertIn("a.title.localeCompare(b.title)", client)
+        self.assertIn(
+            "Problems in the selected scope, alphabetically by title", client
+        )
 
     def test_submit_page_uses_only_server_intake_and_requires_both_apps(self) -> None:
         copy = (REPO_ROOT / "LeaderboardSite/Copy.lean").read_text()
@@ -102,10 +131,7 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertIn("automatically publishes", copy)
         self.assertIn("Apache License 2.0", copy)
         self.assertIn("3. Confirm the release terms", copy)
-        self.assertIn(
-            "The authenticated submission action includes",
-            normalized_copy,
-        )
+        self.assertIn("requires you to confirm", normalized_copy)
         self.assertIn(
             "Scheduled release is recommended and selected by default",
             normalized_copy,
@@ -136,7 +162,10 @@ class PreviewStructureTests(unittest.TestCase):
         )
         self.assertIn("https://github.com/apps/lean-eval-bot", copy)
         self.assertIn("40-character source commit", copy)
-        self.assertIn("require a private GitHub repository", copy)
+        self.assertIn("public or private GitHub repository", copy)
+        self.assertIn("evaluates only the selected problem", copy)
+        self.assertIn("resolves the problem group", normalized_copy)
+        self.assertIn("at most four active submissions", normalized_copy)
         self.assertNotIn("Public repositories need no extra setup", copy)
         self.assertNotIn("Secret (unlisted) gists", copy)
 
@@ -145,10 +174,8 @@ class PreviewStructureTests(unittest.TestCase):
         for field in (
             "checker_wall_time_ms",
             "checker_retired_instructions",
-            "checker_retired_instructions_unavailable_reason",
             "build_wall_time_ms",
             "build_retired_instructions",
-            "build_retired_instructions_unavailable_reason",
             "lines_of_code",
             "file_count",
         ):
@@ -161,11 +188,25 @@ class PreviewStructureTests(unittest.TestCase):
         client = (REPO_ROOT / "static/lifecycle-preview.js").read_text()
 
         self.assertIn('release.status === "scheduled"', client)
-        self.assertIn('["Automatic release", release.release_at', client)
+        self.assertIn('["Source", release.release_at', client)
         self.assertIn(
-            'formattedDate(release.release_at) + " · " + release.release_at',
+            'formattedDate(release.release_at) + " (" + release.release_at + ")"',
             client,
         )
+
+    def test_problem_page_leads_with_statement_and_hides_internal_catalog_state(self) -> None:
+        page = (REPO_ROOT / "LeaderboardSite/Pages/Preview.lean").read_text()
+        client = (REPO_ROOT / "static/lifecycle-preview.js").read_text()
+        style = (REPO_ROOT / "static/style.css").read_text()
+
+        self.assertIn("#[backLink, statement, appShell", page)
+        self.assertNotIn('heading(3, "Lifecycle")', client)
+        self.assertNotIn('heading(3, "Frozen sets")', client)
+        self.assertIn('heading(2, "Accepted solutions")', client)
+        self.assertNotIn("limitations(data.data_limitations)", client[client.index("function renderProblem") : client.index("function run")])
+        self.assertIn(".lifecycle-problem-statement .hl.lean.block", style)
+        self.assertIn("display: block;", style)
+        self.assertIn("white-space: pre;", style)
 
     def test_product_ui_uses_lifecycle_not_schema_terminology(self) -> None:
         sources = [
@@ -196,8 +237,13 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertIn("Checkout private production State for its redacted projection", workflow)
         self.assertIn("persist-credentials: false", workflow)
         self.assertIn("--state-projection", workflow)
-        self.assertIn("--schema-version 6", workflow)
-        self.assertIn(".schema_version == 6", workflow)
+        self.assertIn("scripts/verify_state_contract.py --state-root lean-eval-state", workflow)
+        self.assertLess(
+            workflow.index("scripts/verify_state_contract.py --state-root lean-eval-state"),
+            workflow.index("python3 lean-eval-state/scripts/public_projection.py"),
+        )
+        self.assertIn('--schema-version "$projection_version"', workflow)
+        self.assertIn(".schema_version == 7 or .schema_version == 8", workflow)
         self.assertIn(
             "Scheduled release is recommended and selected by default",
             workflow,
