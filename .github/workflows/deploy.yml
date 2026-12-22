@@ -336,6 +336,10 @@ jobs:
             _site/submit/index.html
           grep -F 'Continue to secure submission service' \
             _site/submit/index.html
+          grep -F 'Submissions go only through this submission service.' \
+            _site/submit/index.html
+          grep -F 'The GitHub issue submission route has been retired' \
+            _site/submit/index.html
           if grep -F 'Production server intake is temporarily paused' \
               _site/submit/index.html; then
             echo "::error::The launch submit page still says server intake is paused."

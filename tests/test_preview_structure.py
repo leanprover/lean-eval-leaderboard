@@ -117,6 +117,8 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertNotIn("Any closure will be announced", copy)
         self.assertNotIn("fallback issue-intake", copy)
         self.assertIn("Continue to secure submission service", copy)
+        self.assertIn("Submissions go only through this submission service.", copy)
+        self.assertIn("The GitHub issue submission route has been retired", copy)
         self.assertIn(
             'def submitCtaUrl    : String :=\n  "' + worker + '"',
             copy,
@@ -265,6 +267,7 @@ class PreviewStructureTests(unittest.TestCase):
         self.assertIn("2026-09-30T06:57:10Z", workflow)
         self.assertIn("launch submit page still says server intake is paused", workflow)
         self.assertIn("retired issue-intake copy", workflow)
+        self.assertIn("The GitHub issue submission route has been retired", workflow)
         self.assertIn(".historical_replay_series | type == \"array\"", workflow)
         self.assertIn(".historical_replay_unavailability | type == \"array\"", workflow)
         self.assertIn("_site/site-data/public-state.json", workflow)

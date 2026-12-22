@@ -276,6 +276,10 @@ def submitLeadBody : VersoDoc Page :=
   [lean-eval-submission-server.lean-eval.workers.dev](https://lean-eval-submission-server.lean-eval.workers.dev/).
   This separate origin is intentional: GitHub OAuth callbacks and the
   application session are scoped to the Worker that handles private intake.
+
+  Submissions go only through this submission service.
+  The GitHub issue submission route has been retired, and issues are not
+  evaluated.
   After submitting, you can
   [return to the leaderboard](https://lean-lang.org/eval/).
   :::
