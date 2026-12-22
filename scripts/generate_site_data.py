@@ -33,6 +33,7 @@ try:
     from scripts.results_schema import (
         ResultsSchemaError,
         parse_schema_version_2_file,
+        result_id,
     )
 except ModuleNotFoundError:
     from lifecycle_site_data import (
@@ -47,7 +48,7 @@ except ModuleNotFoundError:
         load_set_definitions,
         merge_solutions,
     )
-    from results_schema import ResultsSchemaError, parse_schema_version_2_file
+    from results_schema import ResultsSchemaError, parse_schema_version_2_file, result_id
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1123,9 +1124,11 @@ def build_leaderboard_payload(
 ) -> dict[str, Any]:
     """Aggregate results against the complete visible/hidden catalog.
 
-    Records whose stable ``result_id`` is in ``retracted_result_ids`` (State
-    marks them ``leaderboard_eligible: false``) are skipped like hidden
+    Records whose stable ``r2_`` result ID is in ``retracted_result_ids``
+    (State marks them ``leaderboard_eligible: false``) are skipped like hidden
     fixtures: they create no row, score, submitter, or provenance entry.
+    Schema-version-1 records carry no ID, so theirs is derived from the same
+    owner/model/problem/revision identity State uses.
     """
 
     catalog_problem_map = {problem.id: problem for problem in problems}
@@ -1151,7 +1154,13 @@ def build_leaderboard_payload(
                 # Hidden catalog entries are internal fixtures. They must not
                 # create a row, affect a score, or leak into public provenance.
                 continue
-            if record["result_id"] in retracted_result_ids:
+            stable_result_id = record["result_id"] or result_id(
+                user,
+                record["declared_model"],
+                problem_id,
+                record["statement_revision"],
+            )
+            if stable_result_id in retracted_result_ids:
                 continue
             public_submitters.add(user)
             model_name = normalize_model_name(record["declared_model"])

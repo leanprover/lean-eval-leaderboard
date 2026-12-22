@@ -187,6 +187,31 @@ class ResultsCompatibilityTests(unittest.TestCase):
         )
         self.assertNotIn(retracted_record["result_id"], str(leaderboard))
 
+    def test_retracted_schema_version_1_results_match_by_derived_id(self) -> None:
+        retracted = schema_version_1_document()
+        retracted["user"] = "Bob"
+        with (
+            patch("scripts.generate_site_data.git_head", return_value="c" * 40),
+            patch(
+                "scripts.generate_site_data.utc_now",
+                return_value="2026-08-20T00:00:00Z",
+            ),
+        ):
+            leaderboard = build_leaderboard_payload(
+                results_repo=pathlib.Path("results"),
+                benchmark_repo=pathlib.Path("benchmark"),
+                problems=[problem()],
+                raw_results=[schema_version_2_document(), retracted],
+                retracted_result_ids=frozenset(
+                    {result_id("bob", "Claude Opus 4.6", "two_plus_two", 1)}
+                ),
+            )
+        self.assertEqual(
+            leaderboard["entries"][0]["submitters"],
+            [{"user": "alice", "solved_total": 1}],
+        )
+        self.assertEqual(leaderboard["summary"]["submitters"], 1)
+
     def test_invalid_schema_version_2_fails_before_aggregation(self) -> None:
         document = schema_version_2_document()
         document["results"][0]["benchmark_commit"] = "mutable-main"
