@@ -8,8 +8,9 @@ from types import SimpleNamespace
 from scripts.generate_site_data import (
     benchmark_snapshot_lakefile,
     import_root,
-    dedupe_universe_declarations,
     fetch_json_url,
+    hoist_root_namespaces,
+    isolate_fragment_scope,
     load_manifest,
     validate_generated_revisions,
     load_results,
@@ -179,19 +180,61 @@ git = "https://github.com/leanprover/lean4-cli"
 
 
 class SnapshotTransformationTests(unittest.TestCase):
-    def test_deduplicates_universes_across_inlined_modules(self) -> None:
-        fragments = [
-            "universe u v\ndef first := 1",
-            "universe u w -- shared context\nuniverse v -- keep this comment",
-        ]
+    def test_isolates_each_inlined_module_in_its_own_section(self) -> None:
+        fragment = (
+            "/-! A module doc. -/\n"
+            "local notation \"∞\" => (0 : Nat)\n"
+            "noncomputable section\n"
+            "/-- A doc comment whose line starts with a keyword:\n"
+            "section of a bundle. -/\n"
+            "namespace Foo\n"
+            "section Bar -- named\n"
+            "end Bar\n"
+            "end Foo"
+        )
 
         self.assertEqual(
-            dedupe_universe_declarations(fragments),
-            [
-                "universe u v\ndef first := 1",
-                "universe w -- shared context\n-- keep this comment",
-            ],
+            isolate_fragment_scope(fragment),
+            "section\n\n" + fragment + "\n\nend\n\nend",
         )
+
+    def test_isolation_closes_scopes_innermost_first(self) -> None:
+        self.assertEqual(
+            isolate_fragment_scope("namespace A.B\nsection C\ndef x := 1"),
+            "section\n\nnamespace A.B\nsection C\ndef x := 1\n\nend C\nend A.B\n\nend",
+        )
+
+    def test_isolation_leaves_balanced_fragments_closed(self) -> None:
+        self.assertEqual(
+            isolate_fragment_scope("namespace Foo\nuniverse u\nend Foo"),
+            "section\n\nnamespace Foo\nuniverse u\nend Foo\n\nend",
+        )
+
+    def test_hoists_only_selected_top_level_namespaces(self) -> None:
+        fragment = (
+            "/-! doc -/\n"
+            "namespace SimpleGraph\n"
+            "section\n"
+            "end\n"
+            "def Space := Nat\n"
+            "end SimpleGraph\n"
+            "namespace Local\n"
+            "namespace SimpleGraph\n"
+            "end SimpleGraph\n"
+            "end Local"
+        )
+
+        self.assertEqual(
+            hoist_root_namespaces(fragment, {"SimpleGraph"}),
+            (
+                "namespace SimpleGraph\nsection\nend\ndef Space := Nat\nend SimpleGraph",
+                "/-! doc -/\nnamespace Local\nnamespace SimpleGraph\nend SimpleGraph\nend Local",
+            ),
+        )
+
+    def test_hoisting_rejects_unclosed_namespace(self) -> None:
+        with self.assertRaises(ValueError):
+            hoist_root_namespaces("namespace SimpleGraph\ndef x := 1", {"SimpleGraph"})
 
     def test_roots_only_explicitly_selected_dotted_declarations(self) -> None:
         fragment = (

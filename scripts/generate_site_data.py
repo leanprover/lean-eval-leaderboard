@@ -89,6 +89,9 @@ RESULT_USER_RE = re.compile(
 ROOT_DECLARATIONS_BY_PROBLEM = {
     "annals_dirichlet_weyl_bound": {"Nat.IsCubeFree"},
 }
+ROOT_NAMESPACES_BY_PROBLEM = {
+    "ringel_youngs": {"SimpleGraph"},
+}
 ANNALS_PROBABILITY_NOTATION_IMPORT = (
     "import LeanEval.Analysis.AnnalsProbabilityNotation"
 )
@@ -899,38 +902,131 @@ def snapshot_module_name(problem: Problem) -> str:
     return f"BenchmarkProblems.{snapshot_namespace(problem)}"
 
 
-def dedupe_universe_declarations(fragments: list[str]) -> list[str]:
-    """Remove repeated universe names when generated modules are inlined.
+SCOPE_SECTION_RE = re.compile(
+    r"^(?:@\[[^\]]*\]\s*)?(?:(?:noncomputable|public|private|meta)\s+)*"
+    r"section(?:\s+(?P<name>[^\s]+))?$"
+)
+SCOPE_NAMESPACE_RE = re.compile(r"^namespace\s+(?P<name>[^\s]+)$")
+SCOPE_END_RE = re.compile(r"^end(?:\s+(?P<name>[^\s]+))?$")
 
-    `ChallengeDeps.lean` and `Challenge.lean` are separate Lean modules and may
-    legitimately repeat `universe u`. A snapshot file concatenates their bodies,
-    where redeclaring the same universe name is an error. Preserve declaration
-    order while emitting each name only once.
+
+def strip_lean_comments(lines: list[str]) -> list[str]:
+    """Return `lines` with Lean comments blanked out, line for line.
+
+    Block comments nest and may span lines (module docs often contain words
+    such as `section` or `end` at the start of a line), so they are tracked
+    across lines. String literals are not parsed; scope commands never contain
+    them.
     """
-    seen: set[str] = set()
     result: list[str] = []
-    for fragment in fragments:
-        lines: list[str] = []
-        for line in fragment.splitlines():
-            code, separator, comment = line.partition("--")
-            stripped = code.strip()
-            if not stripped.startswith("universe "):
-                lines.append(line)
-                continue
-            names = stripped.removeprefix("universe ").split()
-            fresh = [name for name in names if name not in seen]
-            seen.update(names)
-            if fresh:
-                indent = code[:len(code) - len(code.lstrip())]
-                rebuilt = indent + "universe " + " ".join(fresh)
-                if separator:
-                    rebuilt += " " + separator + comment
-                lines.append(rebuilt)
-            elif separator and comment.strip():
-                indent = code[:len(code) - len(code.lstrip())]
-                lines.append(indent + separator + comment)
-        result.append("\n".join(lines))
+    depth = 0
+    for line in lines:
+        code: list[str] = []
+        index = 0
+        while index < len(line):
+            pair = line[index:index + 2]
+            if pair == "/-":
+                depth += 1
+                index += 2
+            elif depth and pair == "-/":
+                depth -= 1
+                index += 2
+            elif not depth and pair == "--":
+                break
+            else:
+                if not depth:
+                    code.append(line[index])
+                index += 1
+        result.append("".join(code))
     return result
+
+
+def scope_events(lines: list[str]) -> list[tuple[str, str | None, int]]:
+    """List `(kind, name, depth_before)` for each line of a Lean fragment.
+
+    `kind` is `"open"` for `namespace`, `section` (with any modifiers) or
+    `mutual`, `"close"` for `end`, and `""` otherwise. `depth_before` counts
+    the scopes opened earlier in the fragment and still open at that line.
+    """
+    events: list[tuple[str, str | None, int]] = []
+    depth = 0
+    for code in strip_lean_comments(lines):
+        stripped = code.strip()
+        namespace = SCOPE_NAMESPACE_RE.match(stripped)
+        section = SCOPE_SECTION_RE.match(stripped)
+        end = SCOPE_END_RE.match(stripped)
+        if namespace:
+            events.append(("open", namespace.group("name"), depth))
+            depth += 1
+        elif section:
+            events.append(("open", section.group("name"), depth))
+            depth += 1
+        elif stripped == "mutual":
+            events.append(("open", None, depth))
+            depth += 1
+        elif end:
+            events.append(("close", end.group("name"), depth))
+            depth = max(depth - 1, 0)
+        else:
+            events.append(("", None, depth))
+    return events
+
+
+def isolate_fragment_scope(fragment: str) -> str:
+    """Give an inlined module body the scoping it had as its own file.
+
+    `ChallengeDeps.lean` and `Challenge.lean` are separate Lean modules. A
+    module may leave a scope such as `noncomputable section` open, since the
+    end of the file closes it, and its file-level `local notation`, `open`,
+    `variable` and `universe` commands stop at the end of the file. A snapshot
+    file concatenates both bodies, so wrap each one in its own `section` and
+    close whatever scopes it leaves open. Otherwise the per-problem `end
+    Problem<CamelId>` fails on the still-open section, and file-level
+    commands repeated in both modules (for example the same `local notation`)
+    become ambiguous.
+    """
+    lines = fragment.splitlines()
+    stack: list[str | None] = []
+    for kind, name, _ in scope_events(lines):
+        if kind == "open":
+            stack.append(name)
+        elif kind == "close" and stack:
+            stack.pop()
+    closers = [f"end {name}" if name else "end" for name in reversed(stack)]
+    return "\n".join(["section", "", *lines, *([""] + closers if closers else []), "", "end"])
+
+
+def hoist_root_namespaces(fragment: str, names: set[str]) -> tuple[str, str]:
+    """Split out top-level `namespace <name>` blocks that extend root namespaces.
+
+    A block such as `namespace SimpleGraph ... end SimpleGraph` adds
+    declarations to an existing Mathlib namespace so that dot notation
+    (`G.Space`) finds them. Inside the per-problem wrapper Lean would create
+    `Problem<CamelId>.SimpleGraph.Space` instead, which dot notation never
+    finds. Returns `(hoisted, rest)`, where `hoisted` holds the selected blocks
+    to be placed before the wrapper and `rest` is the remaining fragment. The
+    allowlist is explicit because other namespace blocks are meant to live
+    inside the wrapper.
+    """
+    lines = fragment.splitlines()
+    hoisted: list[str] = []
+    rest: list[str] = []
+    current: str | None = None
+    for line, (kind, name, depth) in zip(lines, scope_events(lines)):
+        if current is None and kind == "open" and depth == 0 and name in names:
+            current = name
+        if current is None:
+            rest.append(line)
+            continue
+        hoisted.append(line)
+        if kind == "close" and depth == 1:
+            if name != current:
+                raise ValueError(f"`namespace {current}` closed by `{line.strip()}`")
+            current = None
+            hoisted.append("")
+    if current is not None:
+        raise ValueError(f"`namespace {current}` is never closed")
+    return "\n".join(hoisted).strip(), "\n".join(rest)
 
 
 def preserve_root_declarations(fragment: str, names: set[str]) -> str:
@@ -1011,7 +1107,6 @@ def write_benchmark_snapshot(benchmark_repo: pathlib.Path, problems: list[Proble
     umbrella_imports: list[str] = []
     for problem in sorted_problems:
         imports, fragments = build_problem_fragment(problem, benchmark_repo)
-        fragments = dedupe_universe_declarations(fragments)
         namespace = snapshot_namespace(problem)
         body_lines: list[str] = []
         if is_legacy_single_theorem(problem):
@@ -1027,6 +1122,14 @@ def write_benchmark_snapshot(benchmark_repo: pathlib.Path, problems: list[Proble
             )
             if ANNALS_PROBABILITY_NOTATION_IMPORT in source_imports:
                 fragments = [qualify_probability_root_opens(fragment) for fragment in fragments]
+            root_namespaces = ROOT_NAMESPACES_BY_PROBLEM.get(problem.id, set())
+            if root_namespaces:
+                split = [hoist_root_namespaces(fragment, root_namespaces) for fragment in fragments]
+                fragments = [rest for _, rest in split]
+                for hoisted, _ in split:
+                    if hoisted:
+                        body_lines.append(hoisted)
+                        body_lines.append("")
             # Legacy single-theorem problems wrap their helpers and
             # theorem in a per-problem `Problem<CamelId>` namespace so
             # any short helper names from `ChallengeDeps` don't collide
@@ -1034,8 +1137,8 @@ def write_benchmark_snapshot(benchmark_repo: pathlib.Path, problems: list[Proble
             body_lines.append(f"namespace {namespace}")
             body_lines.append("")
             for fragment in fragments:
-                if fragment:
-                    body_lines.append(fragment)
+                if fragment.strip():
+                    body_lines.append(isolate_fragment_scope(fragment))
                     body_lines.append("")
             body_lines.append(f"end {namespace}")
         else:
@@ -1043,8 +1146,8 @@ def write_benchmark_snapshot(benchmark_repo: pathlib.Path, problems: list[Proble
             # namespace structure verbatim, which gives the body the
             # original namespace context it needs to type-check.
             for fragment in fragments:
-                if fragment:
-                    body_lines.append(fragment)
+                if fragment.strip():
+                    body_lines.append(isolate_fragment_scope(fragment))
                     body_lines.append("")
 
         problem_path = BENCHMARK_SNAPSHOT_ROOT / "BenchmarkProblems" / f"{namespace}.lean"
